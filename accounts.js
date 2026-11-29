@@ -88,7 +88,22 @@
       if (options.min) field.minLength = options.min;
       if (options.max) field.maxLength = options.max;
       if (options.autocomplete) field.autocomplete = options.autocomplete;
-      wrapper.append(field);
+      if (type === 'password') {
+        const controls = element('span', 'password-control');
+        const toggle = element('button', '', 'Show');
+        toggle.type = 'button';
+        toggle.setAttribute('aria-label', 'Show ' + label.toLowerCase());
+        toggle.onclick = () => {
+          const hidden = field.type === 'password';
+          field.type = hidden ? 'text' : 'password';
+          toggle.textContent = hidden ? 'Hide' : 'Show';
+          toggle.setAttribute('aria-label', toggle.textContent + ' ' + label.toLowerCase());
+        };
+        controls.append(field, toggle);
+        wrapper.append(controls);
+      } else {
+        wrapper.append(field);
+      }
       node.append(wrapper);
     }
     const save = element('button', 'accent', action);
@@ -108,8 +123,7 @@
     { min: 15, max: 128, autocomplete: 'new-password' }];
   function login() {
     show('Log in');
-    form(content, [username, ['password', 'Password', 'password', { max: 128, autocomplete: 'current-password' }],
-      ['otp', 'Authenticator code (SuperAdmin only)', 'text', { required: false, max: 6, autocomplete: 'one-time-code' }]],
+    form(content, [username, ['password', 'Password', 'password', { max: 128, autocomplete: 'current-password' }]],
     'Log in', async values => {
       const current = view;
       const loginResult = await request('login', values);
@@ -119,8 +133,18 @@
       await dashboard();
     });
     const actions = element('div', 'account-tools');
-    actions.append(button('Create account', register), button('Request recovery', recover), button('Reset password', restore));
-    content.append(actions);
+    const createAccount = button('Create account', register);
+    createAccount.disabled = true;
+    const registration = element('p', 'muted', 'Checking registration availability…');
+    actions.append(createAccount, button('Request recovery', recover), button('Reset password', restore));
+    content.append(actions, registration);
+    request('registration-status').then(({ enabled }) => {
+      createAccount.disabled = !enabled;
+      registration.textContent = enabled ? '' : 'Registration opens after SuperAdmin connects GitHub.';
+      registration.hidden = enabled;
+    }).catch(() => {
+      registration.textContent = 'Registration requires a connection to the account server.';
+    });
   }
   function displaySecret(title, instructions, value, nextLabel, next) {
     show(title);
@@ -248,11 +272,38 @@
     parent.append(entry);
     return entry;
   }
+  function githubSettings(github, wasOpen) {
+    const panel = widget('General Settings');
+    panel.id = 'settings-widget';
+    panel.open = Boolean(wasOpen);
+    const status = github
+      ? 'GitHub connected to ' + github.repository + ' (' + github.branch + '). Verified ' +
+        new Date(github.checkedAt).toLocaleString() + '.'
+      : 'GitHub is disconnected. Registration is closed.';
+    panel.append(element('p', '', status));
+    form(panel, [
+      ['repository', 'Public GitHub repository (owner/repository)', 'text', { max: 140, value: github?.repository }],
+      ['branch', 'Branch', 'text', { max: 100, value: github?.branch || 'main' }]
+    ], github ? 'Verify GitHub again' : 'Connect and verify GitHub', async values => {
+      await request('github', values);
+      await dashboard();
+      message.textContent = 'GitHub verified. Registration is open.';
+    });
+    if (github) {
+      panel.append(button('Disconnect GitHub', async () => {
+        await request('github', { disconnect: true });
+        await dashboard();
+        message.textContent = 'GitHub disconnected. Registration is closed.';
+      }));
+    }
+  }
+
   async function dashboard() {
     const current = view;
     const data = await request('dashboard');
     if (view !== current || !session) return;
     const admin = session.user.role === 'admin';
+    const settingsWasOpen = content.querySelector('#settings-widget')?.open;
     const usersWasOpen = content.querySelector('#users-widget')?.open;
     show('Dashboard');
     const tools = element('div', 'account-tools');
@@ -266,6 +317,7 @@
         }
       }));
     content.append(tools);
+    if (admin) githubSettings(data.github, settingsWasOpen);
     const songs = widget('Song and Chord Management');
     const editor = element('div');
     songEditor(editor, data);

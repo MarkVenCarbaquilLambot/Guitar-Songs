@@ -1,7 +1,7 @@
 'use strict';
 
 // Change this cache name when publishing changes to the website interface.
-const cacheName = 'guitar-songs-shell-v2';
+const cacheName = 'guitar-songs-shell-v3';
 const shell = ['index.html', 'style.css', 'app.js', 'accounts.js'].map(path => new URL(path, self.registration.scope).href);
 
 self.addEventListener('install', event => {

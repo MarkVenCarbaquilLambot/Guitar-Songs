@@ -97,3 +97,6 @@ input[type="search"]::placeholder { color: var(--muted); }
 .account-secret { display: block; width: fit-content; max-width: 100%; overflow-wrap: anywhere; padding: 12px; border: 1px solid var(--line); }
 .checkbox-label { display: flex; gap: 6px; align-items: center; }
 #account-message { color: var(--accent); }
+.password-control { display: flex; align-items: stretch; gap: 6px; }
+.password-control input { flex: 1; }
+.password-control button { min-width: 62px; }

@@ -1,12 +1,11 @@
 import http from 'node:http';
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const store = resolve(process.env.GUITAR_DATA_DIR || '.guitar-data');
 const dbFile = join(store, 'database.json');
 const initial = JSON.parse(readFileSync(new URL('songs.json', import.meta.url), 'utf8'));
-const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const now = () => Date.now();
 const secret = () => randomBytes(24).toString('base64url');
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -31,32 +30,13 @@ function save(data) {
 function read() {
   return JSON.parse(readFileSync(dbFile, 'utf8'));
 }
-function base32(bytes) {
-  const bits = [...bytes].map(byte => byte.toString(2).padStart(8, '0')).join('');
-  return bits.match(/.{1,5}/g).map(group => alphabet[parseInt(group.padEnd(5, '0'), 2)]).join('');
-}
-function verifyTotp(user, value) {
-  if (typeof value !== 'string' || !/^\d{6}$/.test(value)) return false;
-  const step = Math.floor(now() / 30000);
-  for (const candidate of [step, step - 1, step + 1]) {
-    if (candidate <= (user.lastStep ?? -1)) continue;
-    const counter = Buffer.alloc(8);
-    counter.writeBigUInt64BE(BigInt(candidate));
-    const mac = createHmac('sha1', Buffer.from(user.totp, 'hex')).update(counter).digest();
-    const offset = mac[mac.length - 1] & 15;
-    const code = String((mac.readUInt32BE(offset) & 0x7fffffff) % 1000000).padStart(6, '0');
-    if (timingSafeEqual(Buffer.from(code), Buffer.from(value))) {
-      user.lastStep = candidate;
-      return true;
-    }
-  }
-  return false;
-}
-if (process.argv[2] === 'init-admin') {
-  const username = process.env.GUITAR_ADMIN_USER || 'superadmin';
+const adminUsername = 'SuperAdmin2026';
+const adminCommand = process.argv[2];
+if (adminCommand === 'init-admin' || adminCommand === 'reset-admin') {
+  const username = adminUsername;
   const password = process.env.GUITAR_ADMIN_PASSWORD;
   if (!validUsername(username) || !validPassword(password)) {
-    throw new Error('Set GUITAR_ADMIN_PASSWORD to 15–128 characters and choose a valid GUITAR_ADMIN_USER.');
+    throw new Error('Set GUITAR_ADMIN_PASSWORD to 15–128 characters.');
   }
   mkdirSync(store, { recursive: true, mode: 0o700 });
   let data;
@@ -66,18 +46,29 @@ if (process.argv[2] === 'init-admin') {
     if (error.code !== 'ENOENT') throw error;
     data = { users: [], requests: [], submissions: [], audit: [], catalog: initial };
   }
-  if (data.users.some(user => user.role === 'admin' || userKey(user.username) === userKey(username))) {
-    throw new Error('SuperAdmin already configured or username taken.');
+  const admin = data.users.find(user => user.role === 'admin');
+  if (data.users.some(user => user !== admin && userKey(user.username) === userKey(username))) {
+    throw new Error('The SuperAdmin username is already assigned to another account.');
   }
-  const key = randomBytes(20);
-  data.users.push({ id: secret(), username, password: passwordHash(password), role: 'admin', locked: false, totp: key.toString('hex') });
+  if (adminCommand === 'reset-admin') {
+    if (!admin) throw new Error('Initialize SuperAdmin first.');
+    Object.assign(admin, { username, password: passwordHash(password), locked: false });
+    delete admin.totp;
+    delete admin.lastStep;
+  } else {
+    if (admin) throw new Error('SuperAdmin already exists. Use reset-admin to migrate from v2 or rotate credentials.');
+    data.users.push({ id: secret(), username, password: passwordHash(password), role: 'admin', locked: false });
+  }
   save(data);
-  console.log('Add a time-based 6-digit entry in your authenticator for ' + username + '. Setup key: ' + base32(key));
+  console.log('SuperAdmin credentials saved.');
   process.exit();
 }
 
-read();
+if (!read().users.some(user => user.role === 'admin' && user.username === adminUsername && !user.totp)) {
+  throw new Error('Run init-admin for a new installation or reset-admin to migrate a v2 installation.');
+}
 const sessions = new Map();
+let githubRevision = 0;
 const attempts = new Map();
 const files = {
   '/': ['index.html', 'text/html'],
@@ -153,6 +144,39 @@ function validateSong(input, existingArtists) {
   return { title, key, sheet, artist: match?.name || name, artistId: match?.id || '' };
 }
 
+async function verifyGitHub(input) {
+  const repository = typeof input.repository === 'string' ? input.repository.trim() : '';
+  const branch = typeof input.branch === 'string' ? input.branch.trim() : '';
+  if (!/^[a-zA-Z0-9-]{1,39}\/[a-zA-Z0-9_.-]{1,100}$/.test(repository) ||
+      repository.split('/').some(part => ['.', '..'].includes(part)) ||
+      !/^[a-zA-Z0-9_.-]{1,100}$/.test(branch) || ['.', '..'].includes(branch)) {
+    fail(400, 'Enter owner/repository and a branch name such as main.');
+  }
+  const url = 'https://raw.githubusercontent.com/' + repository + '/refs/heads/' + branch + '/songs.json';
+  try {
+    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000), cache: 'no-store' });
+    if (!response.ok) throw new Error();
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > 8 * 1024 * 1024) throw new Error();
+      chunks.push(chunk);
+    }
+    const catalog = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!Number.isSafeInteger(catalog?.version) || catalog.version < 1 || !Array.isArray(catalog.songs)) throw new Error();
+    const ids = new Set();
+    for (const song of catalog.songs) {
+      if (!song || !['id', 'title', 'artistId', 'artist', 'key', 'sheet'].every(
+        field => typeof song[field] === 'string' && song[field].trim()
+      ) || !/^[A-G][#b]?m?$/.test(song.key) || ids.has(song.id)) throw new Error();
+      ids.add(song.id);
+    }
+  } catch {
+    fail(400, 'Could not verify GitHub. Check that the repository is public and songs.json is valid at the branch root.');
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -185,8 +209,12 @@ const server = http.createServer(async (req, res) => {
     const username = validUsername(input.username) ? userKey(input.username) : '';
     const account = data.users.find(user => userKey(user.username) === username);
 
+    if (path === '/api/registration-status' && method === 'GET') {
+      return send(res, 200, { enabled: Boolean(data.github) });
+    }
     if (path === '/api/register' && method === 'POST') {
       throttle(req, 'register');
+      if (!data.github) fail(403, 'Registration opens after SuperAdmin connects GitHub.');
       if (!username || !validPassword(input.password)) fail(400, 'Use a 3–32 character username and a 15–128 character password.');
       if (account) fail(409, 'That username is unavailable.');
       const question = typeof input.question === 'string' ? input.question.trim() : '';
@@ -203,11 +231,9 @@ const server = http.createServer(async (req, res) => {
     if (path === '/api/login' && method === 'POST') {
       throttle(req, 'login', username);
       if (typeof input.password !== 'string' || input.password.length > 128 ||
-          !passMatches(input.password, account?.password || dummyPassword) || !account || account.locked ||
-          (account.role === 'admin' && !verifyTotp(account, input.otp))) {
+          !passMatches(input.password, account?.password || dummyPassword) || !account || account.locked) {
         fail(401, 'Sign-in failed. Check your credentials or use account recovery.');
       }
-      if (account.role === 'admin') save(data);
       for (const [token, session] of sessions) if (session.expires <= now()) sessions.delete(token);
       const token = secret();
       sessions.set(digest(token), { userId: account.id, expires: now() + 8 * 3600000 });
@@ -261,6 +287,7 @@ const server = http.createServer(async (req, res) => {
         published: admin ? data.catalog.songs : []
       };
       if (admin) {
+        result.github = data.github || null;
         result.users = data.users.filter(item => item.role === 'user').map(publicUser);
         result.requests = data.requests.filter(item => ['pending', 'approved'].includes(item.state) && item.expires > now())
           .map(({ id, userId, state }) => ({ id, userId, state }));
@@ -280,6 +307,25 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {});
     }
     if (!admin) fail(403, 'SuperAdmin access required.');
+    if (path === '/api/github' && method === 'POST') {
+      throttle(req, 'github');
+      const revision = ++githubRevision;
+      if (input.disconnect !== true) await verifyGitHub(input);
+      if (revision !== githubRevision) fail(409, 'GitHub settings changed during verification. Try again.');
+      // Re-read after the network check to preserve other updates made while it ran.
+      const latest = read();
+      if (input.disconnect === true) {
+        delete latest.github;
+      } else {
+        const active = sessions.get(token);
+        if (!active || active.expires <= now()) fail(401, 'Sign in again to continue.');
+        latest.github = { repository: input.repository.trim(), branch: input.branch.trim(),
+          checkedAt: new Date().toISOString() };
+      }
+      audit(latest, user, input.disconnect === true ? 'disconnect github' : 'verify github', latest.github?.repository || '');
+      save(latest);
+      return send(res, 200, { github: latest.github || null });
+    }
     if (path === '/api/publish' && method === 'POST') {
       const submission = data.submissions.find(item => item.id === input.id && item.state === 'pending');
       const existing = data.catalog.songs.find(item => item.id === input.songId);
